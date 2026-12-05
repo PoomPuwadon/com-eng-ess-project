@@ -319,7 +319,9 @@ test('tour: a guest who joins while Tour Mode is on arrives on the host\'s floor
   const tp = late.last('teleport');
   assert.ok(tp, 'a joiner during a tour is teleported');
   assert.equal(tp.floor, 'VT-03');
-  assert.ok(Math.hypot(tp.x - 120, tp.z - 30) < 3.5, 'lands in a ring round the host');
+  assert.equal(tp.toFloor, true, 'asks the client for the floor-list teleport: the same landing spot as the CEO\'s floor button');
+  assert.equal(tp.x, undefined, 'no coordinates: never the host\'s own spot (the host may be standing in the boxing ring)');
+  assert.equal(tp.by, 'Boss');
 });
 
 test('bring: a CEO can teleport one guest to their position; guests cannot, and you cannot bring yourself', () => {

@@ -293,7 +293,7 @@ export function createApp(config, log = console, extra = {}) {
       } catch (e) { if (!res.headersSent) { req.resume(); json(res, e.status || 500, { error: e.status ? e.message : 'Upload failed' }); } if (!e.status) log.error('[upload]', e); }
       return;
     }
-    if (req.method === 'GET' && url.pathname.startsWith('/api/arena-media/file/')) { media.serveFile(req, res, url.pathname.slice('/api/arena-media/file/'.length)); return; }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/arena-media/file/')) { media.serveFile(req, res, url.pathname.slice('/api/arena-media/file/'.length)).catch((e) => { log.warn?.('[media] serve failed:', e.message); if (!res.headersSent) { res.writeHead(500); res.end(); } }); return; }
     if (req.method === 'GET' && url.pathname.startsWith('/api/arena-media/thumb/')) {
       try { const t = await media.thumb(url.pathname.slice('/api/arena-media/thumb/'.length)); res.writeHead(200, { 'Content-Type': t.type, 'Cache-Control': 'public, max-age=86400' }); res.end(t.body); }
       catch (e) { json(res, e.status || 502, { error: e.status ? e.message : 'Thumbnail unavailable' }); }
