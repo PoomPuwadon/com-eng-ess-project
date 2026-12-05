@@ -2,20 +2,34 @@
 import { CONFIG } from './env.js';
 import { createApp } from './app.js';
 import { connect } from './store.js';
+import { createServer } from 'node:http';
 
 process.removeAllListeners('warning'); // node:sqlite prints an ExperimentalWarning on some Node versions
 
 // Supabase Postgres is the database of record when DATABASE_URL is set: load everything before serving.
+// If it cannot be reached (a free Supabase project pauses after a week idle), WAIT and retry instead of exiting:
+// an exit makes Render restart the server every minute, and each restart burns free-tier hours and bandwidth.
+// Meanwhile a tiny holding page answers on the port so the host sees the service as up.
 let store = null, seed;
 if (CONFIG.databaseUrl) {
-  try {
-    store = await connect(CONFIG.databaseUrl, console);
-    seed = await store.loadAll();
-    console.log(`[firm] Supabase Postgres connected · loaded ${Object.values(seed).reduce((n, r) => n + r.length, 0)} rows from ${Object.keys(seed).length} tables`);
-  } catch (e) {
-    console.error('[firm] cannot reach Supabase Postgres (check DATABASE_URL):', e.message);
-    process.exit(1);
+  let holding = null;
+  for (let attempt = 1, wait = 15_000; ; attempt++, wait = Math.min(wait * 2, 300_000)) {
+    try {
+      store = await connect(CONFIG.databaseUrl, console);
+      seed = await store.loadAll();
+      console.log(`[firm] Supabase Postgres connected · loaded ${Object.values(seed).reduce((n, r) => n + r.length, 0)} rows from ${Object.keys(seed).length} tables`);
+      break;
+    } catch (e) {
+      await store?.pool?.end().catch(() => {}); store = null;
+      console.error(`[firm] cannot reach Supabase Postgres (attempt ${attempt}, retrying in ${wait / 1000}s; is the project paused? check DATABASE_URL):`, e.message);
+      if (!holding) {
+        holding = createServer((req, res) => { res.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '60' }); res.end('The firm is opening its doors. Please come back in a minute.'); });
+        holding.listen(CONFIG.port);
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
   }
+  if (holding) await new Promise((r) => holding.close(r));
 }
 
 const app = createApp(CONFIG, console, { store, seed });

@@ -73,12 +73,15 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
 
   // Uploads live on this server's disk; on a host with an ephemeral disk (a redeploy wipes it) the saved list
   // would still name clips whose files are gone, and every viewer's screen went black. Drop such entries.
-  let restored = !blobs; // with a durable blob store, files are restored from it first; only then is anything 'missing'
+  let restored = !blobs; // with a durable blob store, its file list is read first; only then is anything 'missing'
+  const durable = new Set(); // files held in the durable store, downloaded to disk only when first played
+  const fetching = new Map(); // name -> pending download, so 50 viewers starting at once cause one download
+  const have = (name) => existsSync(join(dir, name)) || durable.has(name);
   function pruneMissing() {
     if (!restored) return 0;
     let n = 0;
     for (const f of Object.values(state.fixtures)) {
-      const keep = f.videos.filter((v) => v.kind !== 'file' || existsSync(join(dir, v.file)));
+      const keep = f.videos.filter((v) => v.kind !== 'file' || have(v.file));
       if (keep.length !== f.videos.length) { n += f.videos.length - keep.length; f.videos = keep; }
     }
     if (n) { state.audit.unshift({ at: now(), by: 'system', what: `dropped ${n} uploaded highlight(s) whose file is no longer on the server` }); state.audit.length = Math.min(state.audit.length, 40); db.kvSet(KEY, state); log.warn?.(`[media] dropped ${n} uploaded highlight(s) with no file on disk`); }
@@ -101,7 +104,9 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
   const touch = (f, by) => { f.updatedAt = now(); f.updatedBy = by; if (state.onScreens == null) state.onScreens = f.matchId; };
   const empty = (f) => !f.h2h.length && !f.videos.length;
 
-  /** boot: copy every stored upload that is not on disk back from the durable store, drop orphans, then prune */
+  /** boot: read the durable store's file LIST (names only, a few bytes), drop orphans, then prune.
+   *  Videos are not downloaded here: every boot of a free host would re-pull them all (bandwidth on both
+   *  Render and Supabase). fetchFile() pulls one the first time somebody plays it. */
   async function restore() {
     if (blobs) {
       try {
@@ -109,12 +114,10 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
         for (const name of await blobs.names()) {
           if (!FILE_RE.test(name)) continue;
           if (!keep.has(name)) { await blobs.del(name).catch(() => {}); continue; } // orphan: its highlight was removed
-          if (existsSync(join(dir, name))) continue;
-          const data = await blobs.get(name);
-          if (data) writeFileSync(join(dir, name), data);
+          durable.add(name);
         }
-      } catch (e) { log.warn?.('[media] could not restore uploads from the durable store:', e.message); }
-      restored = true;
+        restored = true;
+      } catch (e) { log.warn?.('[media] could not read the durable store (keeping the highlight list as is):', e.message); }
     }
     if (pruneMissing()) changed();
     return view();
@@ -240,7 +243,7 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
             changed();
             resolve(v);
           };
-          if (blobs) blobs.put(name, v.mime, readFileSync(join(dir, name))).catch((e) => log.warn?.('[media] upload kept on disk only (durable store failed):', e.message)).finally(finish);
+          if (blobs) blobs.put(name, v.mime, readFileSync(join(dir, name))).then(() => durable.add(name)).catch((e) => log.warn?.('[media] upload kept on disk only (durable store failed):', e.message)).finally(finish);
           else finish();
         });
       });
@@ -256,7 +259,7 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
     changed();
     return { removed: v.id };
   }
-  function dropFile(name) { if (FILE_RE.test(name) && !Object.values(state.fixtures).some((f) => f.videos.some((v) => v.file === name))) { try { unlinkSync(join(dir, name)); } catch { /* gone */ } blobs?.del(name).catch(() => {}); } }
+  function dropFile(name) { if (FILE_RE.test(name) && !Object.values(state.fixtures).some((f) => f.videos.some((v) => v.file === name))) { try { unlinkSync(join(dir, name)); } catch { /* gone */ } durable.delete(name); blobs?.del(name).catch(() => {}); } }
   function clear(matchId, by) {
     const f = entry(matchId, false);
     if (!f) return { cleared: false };
@@ -282,8 +285,20 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
     if (!existsSync(path)) throw err(404, 'Not found');
     return { path, size: statSync(path).size, type: name.endsWith('.mp4') ? 'video/mp4' : 'video/webm' };
   }
+  /** the first play after a boot: copy one upload from the durable store to disk (one download per file) */
+  function fetchFile(name) {
+    if (!FILE_RE.test(name) || existsSync(join(dir, name)) || !durable.has(name) || !blobs) return Promise.resolve();
+    if (!fetching.has(name)) {
+      fetching.set(name, blobs.get(name)
+        .then((data) => { if (data) writeFileSync(join(dir, name), data); else durable.delete(name); })
+        .catch((e) => log.warn?.('[media] could not fetch', name, 'from the durable store:', e.message))
+        .finally(() => fetching.delete(name)));
+    }
+    return fetching.get(name);
+  }
   /** GET handler for a stored upload, with Range (seeking) support */
-  function serveFile(req, res, name) {
+  async function serveFile(req, res, name) {
+    await fetchFile(name);
     let info;
     try { info = fileInfo(name); } catch (e) { res.writeHead(e.status || 404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); return; }
     const head = { 'Content-Type': info.type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'public, max-age=86400' };
@@ -336,6 +351,6 @@ export function createArenaMedia({ db, football, dir, blobs = null, offline = fa
     };
   }
 
-  return { view, restore, pruneMissing, fetchH2H, autoFill, setH2H, addYoutube, upload, removeVideo, clear, show, serveFile, thumb, hubOps, onChange: (fn) => listeners.add(fn), dir };
+  return { view, restore, fetchFile, pruneMissing, fetchH2H, autoFill, setH2H, addYoutube, upload, removeVideo, clear, show, serveFile, thumb, hubOps, onChange: (fn) => listeners.add(fn), dir };
 }
 

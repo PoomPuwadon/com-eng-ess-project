@@ -192,7 +192,9 @@ test('arena media: with a durable blob store, uploads survive a disk wipe; remov
   await m2.restore();
   const v = m2.view().fixtures[MATCH.id].videos;
   assert.deepEqual(v.map((x) => x.title), ['Goals', 'Skills'], 'both clips are still advertised');
-  assert.ok(existsSync(join(mdir, up.file)) && existsSync(join(mdir, up2.file)), 'and their files are back on disk');
+  assert.ok(!existsSync(join(mdir, up.file)), 'boot does not download the videos (free-tier bandwidth)');
+  await Promise.all([m2.fetchFile(up.file), m2.fetchFile(up.file), m2.fetchFile(up2.file)]);
+  assert.ok(existsSync(join(mdir, up.file)) && existsSync(join(mdir, up2.file)), 'the first play brings each file back on disk');
   assert.ok(!store.has('0123456789abcdef.mp4'), 'orphans are removed from the store');
   m2.removeVideo(MATCH.id, up.id, 'ceo:Bo');
   assert.ok(!store.has(up.file) && store.has(up2.file), 'removing a highlight removes its stored copy');
