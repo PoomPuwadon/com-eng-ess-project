@@ -91,17 +91,35 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
     return res.json();
   }
 
+  const slim = (m) => ({
+    id: m.id, utcDate: m.utcDate, status: m.status, matchday: m.matchday, stage: m.stage,
+    competition: { code: m.competition?.code, name: m.competition?.name, emblem: m.competition?.emblem },
+    homeTeam: { id: m.homeTeam?.id, name: m.homeTeam?.name, shortName: m.homeTeam?.shortName, tla: m.homeTeam?.tla, crest: m.homeTeam?.crest },
+    awayTeam: { id: m.awayTeam?.id, name: m.awayTeam?.name, shortName: m.awayTeam?.shortName, tla: m.awayTeam?.tla, crest: m.awayTeam?.crest },
+    score: { duration: m.score?.duration, fullTime: m.score?.fullTime, regularTime: m.score?.regularTime },
+  });
+
+  // Positions whose match has left the fixtures window (−2 … +8 days) would never settle, e.g. after the server
+  // was asleep through the match. Look each one up by id (a few per run, inside the request budget).
+  const results = new Map(); // matchId -> slim match, fetched by id
+  const isSim = (id) => id >= 900000 && id < 900100;
+  const findMatch = (id) => matches.find((x) => x.id === id) || results.get(id) || null;
+  async function fetchMissing(max = 3) {
+    if (state.source === 'simulated') return 0;
+    const ids = [...new Set(db.all("SELECT match_id FROM fixture_positions WHERE status = 'open'").map((r) => r.match_id))]
+      .filter((id) => !isSim(id) && !findMatch(id)).slice(0, max);
+    let n = 0;
+    for (const id of ids) {
+      try { const j = await get(`/matches/${id}`); const m = j?.id ? j : j?.match; if (m?.id === id) { results.set(id, slim(m)); n++; } } catch (e) { state.lastError = e.message; break; }
+    }
+    return n;
+  }
+
   async function refreshFixtures() {
     if (state.source === 'simulated') { matches = simulated(); state.lastFetch = Date.now(); return matches.length; }
     const now = Date.now();
     const j = await get(`/matches?competitions=${COMPETITIONS.join(',')}&dateFrom=${day(now - 2 * 86400_000)}&dateTo=${day(now + 8 * 86400_000)}`);
-    matches = (j.matches || []).map((m) => ({
-      id: m.id, utcDate: m.utcDate, status: m.status, matchday: m.matchday, stage: m.stage,
-      competition: { code: m.competition?.code, name: m.competition?.name, emblem: m.competition?.emblem },
-      homeTeam: { id: m.homeTeam?.id, name: m.homeTeam?.name, shortName: m.homeTeam?.shortName, tla: m.homeTeam?.tla, crest: m.homeTeam?.crest },
-      awayTeam: { id: m.awayTeam?.id, name: m.awayTeam?.name, shortName: m.awayTeam?.shortName, tla: m.awayTeam?.tla, crest: m.awayTeam?.crest },
-      score: { duration: m.score?.duration, fullTime: m.score?.fullTime, regularTime: m.score?.regularTime },
-    })).filter((m) => m.homeTeam.id && m.awayTeam.id);
+    matches = (j.matches || []).map(slim).filter((m) => m.homeTeam.id && m.awayTeam.id);
     db.kvSet('football:matches', matches);
     state.lastFetch = Date.now(); state.lastError = null;
     return matches.length;
@@ -186,9 +204,11 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
     const open = db.all("SELECT * FROM fixture_positions WHERE status = 'open'");
     let n = 0;
     for (const p of open) {
-      const m = matches.find((x) => x.id === p.match_id);
-      if (!m) continue;
-      if (m.status === 'CANCELLED' || m.status === 'POSTPONED') {
+      const m = findMatch(p.match_id);
+      // a simulated fixture never gets a real result: hand the stake back once it has had a day to play out
+      const simGone = isSim(p.match_id) && (state.source !== 'simulated' || Date.now() - p.created_at > 86400_000);
+      if (!m && !simGone) continue;
+      if (simGone || m.status === 'CANCELLED' || m.status === 'POSTPONED') {
         db.tx(() => { ledger.post({ actor: 'system:settlement', reason: 'WAGER_VOID', ref: `fx${p.id}`, idem: `fx:${p.id}:settle`, transfers: [{ from: `ESCROW:BET:fx${p.id}`, to: p.owner, amount: p.stake }] }); db.run("UPDATE fixture_positions SET status='void', payout=?, settled_at=? WHERE id=?", p.stake, Date.now(), p.id); });
         n++; continue;
       }
@@ -242,6 +262,24 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
     return out;
   }
 
+  // ---------------------------------------------------------------- the desk's track record (every position it ever took)
+  function deskRecord(limit = 60) {
+    const all = db.all('SELECT id, match_id, label, stake, price, status, payout, created_at, settled_at FROM fixture_positions WHERE owner = ? ORDER BY id', DEPT_SPORTS);
+    const t = { positions: all.length, open: 0, won: 0, lost: 0, returned: 0, staked: 0, atRisk: 0, returnedCash: 0, net: 0 };
+    let cum = 0;
+    const rows = all.map((p) => {
+      const settled = p.status !== 'open';
+      const pnl = settled ? (p.payout || 0) - p.stake : null;
+      if (p.status === 'open') { t.open++; t.atRisk += p.stake; } else if (p.status === 'gain') t.won++; else if (p.status === 'contributed') t.lost++; else t.returned++;
+      if (settled && p.status !== 'void') { t.staked += p.stake; t.returnedCash += p.payout || 0; }
+      if (settled) cum += pnl;
+      return { ...p, pnl, cum: settled ? cum : null };
+    });
+    t.net = cum;
+    const decided = t.won + t.lost;
+    return { balance: ledger.balance(DEPT_SPORTS), totals: { ...t, hitRate: decided ? t.won / decided : null, roi: t.staked ? t.net / t.staked : null }, history: rows.reverse().slice(0, limit) };
+  }
+
   // ---------------------------------------------------------------- views
   const view = (m) => m && ({ ...m, pricing: (m.status === 'TIMED' || m.status === 'SCHEDULED') ? pricing(m) : null });
   function snapshot(owner) {
@@ -251,7 +289,7 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
       marquee: mq ? { ...view(mq), preview: marquee.preview, points: marquee.points, by: marquee.by, model: marquee.model || null } : null,
       fixtures: upcoming().slice(0, 30).map(view), markets: MARKETS, lastFetch: state.lastFetch, lastError: state.lastError,
       mine: owner ? db.all('SELECT id, match_id, label, stake, price, status, payout, created_at FROM fixture_positions WHERE owner = ? ORDER BY id DESC LIMIT 30', owner) : [],
-      desk: { balance: ledger.balance(DEPT_SPORTS), positions: db.all('SELECT label, stake, price, status, payout FROM fixture_positions WHERE owner = ? ORDER BY id DESC LIMIT 8', DEPT_SPORTS) },
+      desk: deskRecord(),
     };
   }
 
@@ -263,6 +301,7 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
     // club following for the scouting window (Wikimedia, free, cached a week)
     let fresh = 0;
     try { fresh = await follow.refresh(upcoming().filter((m) => Date.parse(m.utcDate) - Date.now() < 7 * 86400_000).flatMap((m) => [m.homeTeam, m.awayTeam])); } catch (e) { log.warn?.('[football] following', e.message); }
+    try { await fetchMissing(); } catch { /* next cycle */ }
     settle();
     if (!marquee || marquee.v !== MARQUEE_V || fresh > 0 || !upcoming().some((m) => m.id === marquee.id) || Date.now() - marquee.at > 3 * 3600_000) await scout(reason);
     agentTick();
@@ -271,9 +310,9 @@ export function createFootball({ db, ledger, treasury, llm, config, log = consol
     cycle('boot').catch(() => {});
     timers.push(setInterval(() => cycle('scheduled').catch(() => {}), 30 * 60_000));
     // results while positions are open: one fixtures call every 10 min (same endpoint)
-    timers.push(setInterval(() => { if (db.get("SELECT 1 FROM fixture_positions WHERE status = 'open' LIMIT 1")) refreshFixtures().then(settle).catch(() => {}); }, 10 * 60_000));
+    timers.push(setInterval(() => { if (db.get("SELECT 1 FROM fixture_positions WHERE status = 'open' LIMIT 1")) refreshFixtures().then(() => fetchMissing()).then(settle).catch(() => {}); }, 10 * 60_000));
   }
   const stop = () => timers.forEach(clearInterval);
 
-  return { request: get, start, stop, cycle, scout, open, settle, agentTick, snapshot, crest, refreshFixtures, state, _setMatches: (ms) => { matches = ms; }, matches: () => matches, playerAccount: player };
+  return { request: get, start, stop, cycle, scout, open, settle, agentTick, snapshot, deskRecord, fetchMissing, crest, refreshFixtures, state, _setMatches: (ms) => { matches = ms; }, matches: () => matches, playerAccount: player };
 }

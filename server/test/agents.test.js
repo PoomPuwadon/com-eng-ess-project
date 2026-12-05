@@ -174,4 +174,39 @@ test('football positions: players and the Sports Desk agent stake through the le
   assert.equal(app.ledger.balance(VAULT), vault0 - (pay - 10_000) + 5_000);
   void pos2;
   assert.ok(app.ledger.reconcile().ok);
+  // the desk's track record: one settled position, its P&L and the running total
+  const rec = fb.deskRecord();
+  assert.equal(rec.totals.positions, 1);
+  assert.equal(rec.history[0].pnl, rec.totals.net);
+  assert.equal(rec.totals.won + rec.totals.lost, 1);
+  assert.equal(rec.history[0].cum, rec.totals.net);
+  assert.equal(fb.snapshot(null).desk.totals.positions, 1, 'the terminal gets the record');
+});
+
+test('football positions: a position whose match left the fixture list still settles (looked up by id); simulated ones are returned', async () => {
+  const app = createApp({ dbFile: ':memory:', startingBalance: 1_000_000, offline: true, llmEnabled: false, anthropicKey: '', finnhubKey: '', modelTick: 'claude-haiku-5-5', llmMonthlyCapUsd: 75, allowClosedFills: true, lotteryBackfillFrom: '2020-01-01' }, quiet);
+  const fb = app.football;
+  await fb.cycle('test');
+  const { player } = app.players.create();
+  const acct = `PLAYER:${player.id}`;
+  const m = fb.snapshot(null).marquee;
+  const sim = fb.open({ owner: acct, matchId: m.id, market: '1X2', pick: 'H', stake: 2_000, actor: 'test' });
+  // a live fixture position, then the fixture drops out of the window (the server slept through the match)
+  const live = { ...fb.matches()[1], id: 560645, simulated: undefined };
+  fb._setMatches([live]);
+  const pos = fb.open({ owner: acct, matchId: 560645, market: '1X2', pick: 'H', stake: 10_000, actor: 'test' });
+  fb._setMatches([]);
+  fb.state.source = 'football-data.org';
+  assert.equal(fb.settle(), 1, 'the simulated position is returned once the live feed is on');
+  assert.equal(app.db.get('SELECT status FROM fixture_positions WHERE id = ?', sim.id).status, 'void');
+  assert.equal(app.db.get('SELECT status FROM fixture_positions WHERE id = ?', pos.id).status, 'open', 'no result known yet');
+  const calls = [], realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => { calls.push(String(url)); return { ok: true, json: async () => ({ ...live, status: 'FINISHED', score: { duration: 'REGULAR', fullTime: { home: 2, away: 0 } } }) }; };
+  try { assert.equal(await fb.fetchMissing(), 1); } finally { globalThis.fetch = realFetch; }
+  assert.ok(calls[0].endsWith('/matches/560645'), 'looked up by id');
+  assert.equal(fb.settle(), 1);
+  const after = app.db.get('SELECT status, payout FROM fixture_positions WHERE id = ?', pos.id);
+  assert.equal(after.status, 'gain');
+  assert.equal(after.payout, Math.floor(10_000 * pos.price));
+  assert.ok(app.ledger.reconcile().ok);
 });
