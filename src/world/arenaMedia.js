@@ -131,6 +131,7 @@ function clipUrl(src) {
 }
 function playFile(sl, v) {
   stopVideo(sl);
+  if (!wasVisible) return; // a 10+ MB download: only once VT-02 is on screen (apply() runs again when it becomes visible)
   const vid = Object.assign(document.createElement('video'), { muted: true, playsInline: true, preload: 'auto' });
   const token = (sl.token = (sl.token || 0) + 1);
   clipUrl(v.src).then((u) => { if (sl.token === token && sl.video === vid) { vid.src = u; vid.play().catch(() => {}); } }).catch(() => { if (sl.video === vid) { markFailed(v); advance(sl); } });

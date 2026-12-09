@@ -127,3 +127,20 @@ test('restarting on the same working file does not queue the seeded rows for re-
   db.close?.();
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('no-op writes are not replicated: an unchanged kv value or an UPDATE that changes nothing', async () => {
+  const pool = fakePool();
+  const store = await connect('postgres://x', quiet, { pool });
+  const app = createApp(cfg, quiet, { store, seed: {} });
+  await store.flush();
+  app.db.kvSet('probe', { a: 1 });
+  assert.equal(app.db.get("SELECT COUNT(*) AS n FROM _changes WHERE tbl = 'kv'").n, 1);
+  await store.flush();
+  app.db.kvSet('probe', { a: 1 }); // same value again
+  app.db.run("UPDATE kv SET value = value WHERE key = 'probe'"); // an update that changes nothing
+  assert.equal(app.db.get("SELECT COUNT(*) AS n FROM _changes WHERE tbl = 'kv'").n, 0, 'nothing queued');
+  app.db.kvSet('probe', { a: 2 });
+  assert.equal(app.db.get("SELECT COUNT(*) AS n FROM _changes WHERE tbl = 'kv'").n, 1, 'a real change is');
+  await store.close();
+  app.stop();
+});

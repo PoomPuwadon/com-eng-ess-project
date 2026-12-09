@@ -49,9 +49,15 @@ export class Realtime {
         if (m.meta) this.meta = m.meta;
         this.emit('status', { connected: true }); this.emit('role', { role: m.role, elevated: m.elevated }); this.emit('meta', this.meta);
         break;
-      case 'snap':
-        this.players = m.p.map((r) => ({ id: r[0], name: r[1], role: r[2], device: r[3], x: r[4], y: r[5], z: r[6], yaw: r[7], floor: r[8], room: r[9], spd: r[10] }));
+      case 'snap': // a keyframe (p: everyone, full rows) or a delta (d: only players who moved, pose only)
+        if (m.p) this.byId = new Map(m.p.map((r) => [r[0], { id: r[0], name: r[1], role: r[2], device: r[3], x: r[4], y: r[5], z: r[6], yaw: r[7], floor: r[8], room: r[9], spd: r[10] }]));
+        for (const r of m.d || []) { const o = this.byId?.get(r[0]); if (o) Object.assign(o, { x: r[1], y: r[2], z: r[3], yaw: r[4], floor: r[5], room: r[6], spd: r[7] }); } // a newcomer arrives with the next keyframe
+        this.players = [...(this.byId?.values() || [])];
         this.emit('snap', { at: m.at, players: this.players, race: m.race });
+        break;
+      case 'left': // gone at once (deltas never list a departure; keyframes would only drop them up to 2 s later)
+        if (this.byId?.delete(m.id)) { this.players = [...this.byId.values()]; this.emit('snap', { at: Date.now(), players: this.players }); }
+        this.emit('left', m);
         break;
       case 'meta': this.meta = m.meta; this.emit('meta', m.meta); break;
       case 'role': this.role = m.role; this.elevated = m.elevated; this.emit('role', m); break;

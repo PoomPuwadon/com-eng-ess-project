@@ -89,9 +89,10 @@ export async function connect(url, log = console, { pool: injected } = {}) {
       const objNew = cols.map((c) => `'${c.name}', new.${q(c.name)}`).join(', ');
       const pkNew = pk.map((c) => `new.${q(c)}`).join(', ');
       const pkOld = pk.map((c) => `old.${q(c)}`).join(', ');
+      const changedCols = cols.map((c) => `old.${q(c.name)} IS NOT new.${q(c.name)}`).join(' OR '); // a no-op UPDATE is not sent
       db.exec(`DROP TRIGGER IF EXISTS _rep_i_${t}; DROP TRIGGER IF EXISTS _rep_u_${t}; DROP TRIGGER IF EXISTS _rep_d_${t};
         CREATE TRIGGER _rep_i_${t} AFTER INSERT ON ${q(t)} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'u', json_array(${pkNew}), json_object(${objNew})); END;
-        CREATE TRIGGER _rep_u_${t} AFTER UPDATE ON ${q(t)} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'u', json_array(${pkNew}), json_object(${objNew})); END;
+        CREATE TRIGGER _rep_u_${t} AFTER UPDATE ON ${q(t)} WHEN ${changedCols} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'u', json_array(${pkNew}), json_object(${objNew})); END;
         CREATE TRIGGER _rep_d_${t} AFTER DELETE ON ${q(t)} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'd', json_array(${pkOld}), NULL); END;`);
     }
     ready = syncSchema(tables).catch((e) => log.warn('[store] schema check failed:', e.message));

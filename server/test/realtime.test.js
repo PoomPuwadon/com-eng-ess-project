@@ -390,3 +390,26 @@ test('presence: a second connection for the same account replaces the first', ()
   assert.ok(a.last('kicked'), 'and told why');
   assert.ok(inbox.find((x) => x.t === 'welcome'), 'the newer one is welcomed');
 });
+
+// ---------------------------------------------------------------- bandwidth: keyframes + per-floor deltas
+test('snapshots: a keyframe on joining, then only moved players, only to their floor; idle ticks send nothing', () => {
+  const app = mkApp();
+  const a = client(app, 'Ava'), b = client(app, 'Ben'), c = client(app, 'Cy');
+  a.pose('L', 1, 0, 1); b.pose('L', 5, 0, 5); c.pose('OT-01', 9, 0, 9);
+  const snaps = (x) => x.inbox.filter((m) => m.t === 'snap');
+  app.hub.tick(); // first frame for everyone: a full keyframe
+  for (const x of [a, b, c]) { const s = snaps(x).at(-1); assert.ok(s.k && s.p.length === 3, 'keyframe with every player'); x.inbox.length = 0; }
+  app.hub.tick(); // nobody moved
+  for (const x of [a, b, c]) assert.equal(snaps(x).length, 0, 'an idle tick sends nothing');
+  a.pose('L', 2, 0, 1);
+  app.hub.tick();
+  const d = snaps(b).at(-1);
+  assert.ok(d && !d.p && d.d.length === 1 && d.d[0][0] === a.c.id && d.d[0][1] === 2, 'only the mover, pose only');
+  assert.equal(snaps(c).length, 0, 'another floor does not hear it');
+  c.pose('L', 3, 0, 3); // Cy arrives on L: gets a full keyframe, L hears Cy arrive
+  app.hub.tick();
+  assert.ok(snaps(c).at(-1).k, 'changing floor sends a keyframe');
+  assert.ok(snaps(a).at(-1).d.some((r) => r[0] === c.c.id));
+  for (let i = 0; i < 25; i++) app.hub.tick();
+  assert.ok(snaps(c).some((s) => s.k && s.p.length === 3), 'a keyframe every 2 s keeps everyone in sync');
+});

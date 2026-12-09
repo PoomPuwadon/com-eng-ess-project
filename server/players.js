@@ -28,7 +28,7 @@ export function createPlayers(db, ledger, config) {
     const h = hash(token);
     const p = db.get('SELECT id FROM players WHERE token_hash = ?', h) || db.get('SELECT player_id AS id FROM sessions WHERE token_hash = ?', h);
     if (!p) return null;
-    db.run('UPDATE players SET last_seen = ? WHERE id = ?', Date.now(), p.id);
+    db.run('UPDATE players SET last_seen = ? WHERE id = ? AND COALESCE(last_seen, 0) < ?', Date.now(), p.id, Date.now() - 60_000); // at most once a minute (every write is replicated)
     return get(p.id);
   }
   function rename(id, name) {

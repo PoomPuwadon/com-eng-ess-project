@@ -160,6 +160,7 @@ export function createHub({ players, auth, ledger, config, log = console }) {
     if (baskets.has(c.id)) putDown(c.id); // a host leaving drops the basket safely
     else gameCtx.release(c.id);
     if (tour.host === c.id) { const next = list().find((o) => o.role === 'ceo'); tour = next ? { ...tour, host: next.id, hostName: next.name } : { on: false, host: null, hostName: null, floor: null, room: null, since: null }; }
+    lastPose.delete(c.id);
     if (c.ready) { broadcast({ t: 'left', id: c.id }); dirtyMeta = true; }
   }
 
@@ -366,6 +367,12 @@ export function createHub({ players, auth, ledger, config, log = console }) {
       return [c.id, c.name, c.role, c.device, ...(p ? [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2), +p.yaw.toFixed(2), p.floor, p.room, +p.spd.toFixed(1)] : [0, 0, 0, 0, null, null, 0])];
     });
   }
+  // Bandwidth: a full frame of everyone to everyone at 10 Hz grows with the SQUARE of the player count (50 players:
+  // ~2 MB/s). So: a full keyframe every 2 s (and on joining or changing floor), and in between only the players
+  // who moved, sent only to receivers on the floor they are on (or just left). Idle floors get nothing.
+  const KEY_EVERY = 20;
+  const lastPose = new Map(); // conn id -> { key, floor } as last sent
+  let tickN = 0;
   let last = Date.now();
   function tick() {
     const now = Date.now(), dt = Math.min(0.5, (now - last) / 1000); last = now;
@@ -374,8 +381,34 @@ export function createHub({ players, auth, ledger, config, log = console }) {
     const ps = list();
     if (!ps.length) return;
     const raceView = race.active() ? race.view() : null;
-    const frame = JSON.stringify({ t: 'snap', at: now, p: snapshot(), ...(raceView ? { race: raceView.racers.map((r) => [r.conn, r.d, r.tps, r.v]) } : {}) });
-    for (const c of ps) { try { c.send(frame); } catch { /* gone */ } }
+    const extra = raceView ? { race: raceView.racers.map((r) => [r.conn, r.d, r.tps, r.v]) } : {};
+    let full = null;
+    const fullFrame = () => (full ??= JSON.stringify({ t: 'snap', at: now, k: 1, p: snapshot(), ...extra }));
+    const key = ++tickN % KEY_EVERY === 0;
+    const moved = [];
+    for (const c of ps) {
+      const p = poseOf(c.id);
+      if (!p) continue;
+      const k = `${p.x.toFixed(2)}|${p.y.toFixed(2)}|${p.z.toFixed(2)}|${p.yaw.toFixed(2)}|${p.floor}|${p.room}|${p.spd.toFixed(1)}`;
+      const was = lastPose.get(c.id);
+      if (was?.key === k) continue;
+      lastPose.set(c.id, { key: k, floor: p.floor });
+      moved.push({ row: [c.id, +p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2), +p.yaw.toFixed(2), p.floor, p.room, +p.spd.toFixed(1)], floor: p.floor, prev: was?.floor });
+    }
+    const byFloor = new Map();
+    const deltaFor = (f) => {
+      if (!byFloor.has(f)) {
+        const rows = moved.filter((m) => m.floor === f || m.prev === f).map((m) => m.row);
+        byFloor.set(f, rows.length || raceView ? JSON.stringify({ t: 'snap', at: now, d: rows, ...extra }) : null);
+      }
+      return byFloor.get(f);
+    };
+    for (const c of ps) {
+      const f = poseOf(c.id)?.floor ?? null;
+      const frame = key || !c.snapSent || c.snapFloor !== f ? fullFrame() : deltaFor(f);
+      c.snapSent = true; c.snapFloor = f;
+      if (frame) { try { c.send(frame); } catch { /* gone */ } }
+    }
     if (dirtyMeta) { dirtyMeta = false; broadcast({ t: 'meta', meta: meta() }); }
   }
 

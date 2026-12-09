@@ -1,5 +1,6 @@
 // Composition root: DB, ledger, services, schedulers and the HTTP/SSE API.
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, extname, normalize } from 'node:path';
 import { ROOT } from './env.js';
@@ -131,7 +132,13 @@ export function createApp(config, log = console, extra = {}) {
   let stop = () => { rouletteAi.stop(); timers.forEach((t) => { clearInterval(t); clearTimeout(t); }); market.stop(); };
 
   // ---------------------------------------------------------------- HTTP
-  const json = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
+  // Bandwidth: JSON shrinks ~4x gzipped; the game bundle 1.65 MB -> 0.5 MB, and its hashed files are cached for good.
+  const json = (res, status, body) => {
+    const s = JSON.stringify(body);
+    if (res.gz && s.length > 1024) { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }); res.end(gzipSync(s, { level: 6 })); return; }
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding' }); res.end(s);
+  };
+  const staticCache = new Map(); // file -> { raw, gz } (built once per server start)
   const readBody = (req, max = 64_000) => new Promise((resolve, reject) => {
     let s = ''; req.on('data', (c) => { s += c; if (s.length > max) { reject(Object.assign(new Error('Body too large'), { status: 413 })); req.destroy(); } });
     req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(Object.assign(new Error('Invalid JSON'), { status: 400 })); } });
@@ -277,6 +284,7 @@ export function createApp(config, log = console, extra = {}) {
 
   async function handle(req, res) {
     const url = new URL(req.url, 'http://x');
+    res.gz = /gzip/.test(req.headers['accept-encoding'] || '');
     if (url.pathname === '/api/football/crest') { // club crests, proxied same-origin (3D canvases) and cached
       try { const c = await football.crest(url.searchParams.get('u')); res.writeHead(200, { 'Content-Type': c.type, 'Cache-Control': 'public, max-age=86400' }); res.end(c.body); }
       catch (e) { json(res, e.status || 502, { error: e.status ? e.message : 'Crest unavailable' }); }
@@ -324,8 +332,20 @@ export function createApp(config, log = console, extra = {}) {
     if (!existsSync(file) || statSync(file).isDirectory()) file = join(dist, 'index.html');
     if (!existsSync(file)) return json(res, 404, { error: 'Client not built — run npm run build, or use npm run dev' });
     const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.json': 'application/json', '.mp4': 'video/mp4' };
-    res.writeHead(200, { 'Content-Type': types[extname(file)] || 'application/octet-stream' });
-    res.end(readFileSync(file));
+    let c = staticCache.get(file);
+    if (!c) {
+      const raw = readFileSync(file);
+      c = { raw, gz: /\.(html|js|css|svg|json)$/.test(file) && raw.length > 1024 ? gzipSync(raw, { level: 9 }) : null };
+      staticCache.set(file, c);
+    }
+    const head = {
+      'Content-Type': types[extname(file)] || 'application/octet-stream', Vary: 'Accept-Encoding',
+      // Vite fingerprints everything under /assets/ (the name changes when the content does): cache it for a year
+      'Cache-Control': file.includes(`${join('dist', 'assets')}`) ? 'public, max-age=31536000, immutable' : 'no-cache',
+    };
+    if (c.gz && res.gz) { res.writeHead(200, { ...head, 'Content-Encoding': 'gzip' }); res.end(c.gz); return; }
+    res.writeHead(200, head);
+    res.end(c.raw);
   }
 
   const server = createServer(handle);

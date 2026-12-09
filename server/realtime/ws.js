@@ -4,7 +4,8 @@ import { WebSocketServer } from 'ws';
 import { SNAPSHOT_HZ } from './hub.js';
 
 export function attachWs(server, hub, log = console) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  // permessage-deflate: position frames are repetitive JSON and shrink several times over (bandwidth is metered)
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024, perMessageDeflate: { zlibDeflateOptions: { level: 1, memLevel: 7 }, threshold: 128, concurrencyLimit: 10 } });
   server.on('upgrade', (req, socket, head) => {
     if (!req.url.startsWith('/api/ws')) { socket.destroy(); return; }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));

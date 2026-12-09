@@ -147,6 +147,10 @@ export function openDb(file, { seed } = {}) {
     }
   };
   db.kvGet = (k, d = null) => { const r = db.get('SELECT value FROM kv WHERE key = ?', k); return r ? JSON.parse(r.value) : d; };
-  db.kvSet = (k, v) => db.run('INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', k, JSON.stringify(v));
+  db.kvSet = (k, v) => { // unchanged values are not rewritten (each write is replicated to Supabase)
+    const s = JSON.stringify(v);
+    if (db.get('SELECT value FROM kv WHERE key = ?', k)?.value === s) return;
+    db.run('INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', k, s);
+  };
   return db;
 }
