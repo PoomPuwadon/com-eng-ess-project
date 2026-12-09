@@ -45,7 +45,31 @@ export async function connect(url, log = console, { pool: injected } = {}) {
     };
   } catch (e) { log.warn('[store] durable file storage unavailable (uploads stay on local disk only):', e.message); } // never block boot over this
 
-  let db = null, timer = null, flushing = null, lastError = null, flushed = 0;
+  let db = null, timer = null, flushing = null, lastError = null, flushed = 0, ready = Promise.resolve(), failStreak = 0, nextTry = 0;
+
+  // A table or column added to the app after the Supabase database was first set up would otherwise never exist
+  // there: every flush then fails on it, rolls back, and re-sends the WHOLE pending batch every 1.5 s (that burnt
+  // the free tier's bandwidth). So each boot adds whatever is missing, and only that (no DDL when nothing is).
+  const PG_TYPE = (t) => (/INT/i.test(t) ? 'BIGINT' : /REAL|FLOA|DOUB|NUM/i.test(t) ? 'DOUBLE PRECISION' : 'TEXT');
+  async function syncSchema(tables) {
+    const { rows } = await pool.query("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'");
+    const pg = new Map();
+    for (const r of rows || []) { if (!pg.has(r.table_name)) pg.set(r.table_name, new Set()); pg.get(r.table_name).add(r.column_name); }
+    for (const t of tables) {
+      const cols = db.all(`PRAGMA table_info(${q(t)})`);
+      const have = pg.get(t);
+      if (!have) {
+        const pk = cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => q(c.name));
+        await pool.query(`CREATE TABLE IF NOT EXISTS ${q(t)} (${cols.map((c) => `${q(c.name)} ${PG_TYPE(c.type)}`).join(', ')}${pk.length ? `, PRIMARY KEY (${pk.join(', ')})` : ''})`);
+        log.warn(`[store] created missing Supabase table ${t}`);
+        continue;
+      }
+      for (const c of cols.filter((x) => !have.has(x.name))) {
+        await pool.query(`ALTER TABLE ${q(t)} ADD COLUMN IF NOT EXISTS ${q(c.name)} ${PG_TYPE(c.type)}`);
+        log.warn(`[store] added missing Supabase column ${t}.${c.name}`);
+      }
+    }
+  }
 
   /** Every table's rows, read from Postgres: { table: [row, ...] }. */
   async function loadAll() {
@@ -70,7 +94,10 @@ export async function connect(url, log = console, { pool: injected } = {}) {
         CREATE TRIGGER _rep_u_${t} AFTER UPDATE ON ${q(t)} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'u', json_array(${pkNew}), json_object(${objNew})); END;
         CREATE TRIGGER _rep_d_${t} AFTER DELETE ON ${q(t)} BEGIN INSERT INTO _changes(tbl, op, pk, row) VALUES ('${t}', 'd', json_array(${pkOld}), NULL); END;`);
     }
-    timer = setInterval(() => { flush().catch(() => {}); }, FLUSH_MS);
+    ready = syncSchema(tables).catch((e) => log.warn('[store] schema check failed:', e.message));
+    // after a failure, wait longer before each retry (1.5 s doubling to 2 min): a flush that keeps failing must
+    // not re-send the same batch forever at full speed
+    timer = setInterval(() => { if (Date.now() >= nextTry) flush().catch(() => {}); }, FLUSH_MS);
     timer.unref?.();
   }
 
@@ -96,6 +123,7 @@ export async function connect(url, log = console, { pool: injected } = {}) {
     if (!db) return Promise.resolve(0);
     if (flushing) return flushing;
     flushing = (async () => {
+      await ready;
       const pending = db.all('SELECT seq, tbl, op, pk, row FROM _changes ORDER BY seq LIMIT 5000');
       if (!pending.length) return 0;
       // keep only the latest change per row
@@ -119,11 +147,12 @@ export async function connect(url, log = console, { pool: injected } = {}) {
       } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         lastError = e.message;
-        log.warn('[store] flush failed, will retry:', e.message);
+        failStreak++; nextTry = Date.now() + Math.min(120_000, FLUSH_MS * 2 ** failStreak);
+        log.warn(`[store] flush failed (${failStreak} in a row, next try in ${Math.round((nextTry - Date.now()) / 1000)} s):`, e.message);
         throw e;
       } finally { client.release(); }
       db.run('DELETE FROM _changes WHERE seq <= ?', pending[pending.length - 1].seq);
-      flushed += pending.length; lastError = null;
+      flushed += pending.length; lastError = null; failStreak = 0; nextTry = 0;
       return pending.length;
     })().finally(() => { flushing = null; });
     return flushing;

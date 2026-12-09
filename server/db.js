@@ -108,6 +108,10 @@ export function openDb(file, { seed } = {}) {
     if (!db.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === 'model')) db.exec(`ALTER TABLE ${t} ADD COLUMN model TEXT`);
   }
   if (seed) {
+    // A working file left by an earlier run on the same disk still has the replication triggers: seeding through
+    // them would queue every row again and re-upload the whole database to Supabase on every restart.
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all()) if (name.startsWith('_rep_')) db.exec(`DROP TRIGGER IF EXISTS "${name}"`);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_changes'").get()) db.exec('DELETE FROM _changes');
     db.exec('BEGIN');
     for (const [t, rows] of Object.entries(seed)) {
       if (!rows.length) continue;

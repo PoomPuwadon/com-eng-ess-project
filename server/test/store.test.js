@@ -81,3 +81,49 @@ test('restart: rows replicated from one server load into the next with accounts 
   await store2.close();
   app2.stop();
 });
+
+test('a table or column the Supabase database lacks is created before the first flush (no endless failed flushes)', async () => {
+  const pool = fakePool();
+  const run = pool.query;
+  // Postgres knows every table except agent_events, and orders lacks its model column
+  pool.query = async (sql, params) => {
+    if (/information_schema\.columns/.test(sql)) {
+      const db = openDb(':memory:');
+      const rows = [];
+      for (const { name } of db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")) {
+        if (name === 'agent_events') continue;
+        for (const c of db.all(`PRAGMA table_info("${name}")`)) if (!(name === 'orders' && c.name === 'model')) rows.push({ table_name: name, column_name: c.name });
+      }
+      return { rows };
+    }
+    return run(sql, params);
+  };
+  const store = await connect('postgres://x', quiet, { pool });
+  const app = createApp(cfg, quiet, { store, seed: {} });
+  app.auth.register('Cara', 'secret1');
+  await store.flush();
+  const ddl = pool.log.map((l) => l.sql).filter((s) => /^(CREATE TABLE|ALTER TABLE)/.test(s));
+  assert.equal(ddl.length, 2, ddl.join('\n'));
+  assert.match(ddl.join('\n'), /CREATE TABLE IF NOT EXISTS "agent_events" \("id" BIGINT.*PRIMARY KEY \("id"\)\)/);
+  assert.match(ddl.join('\n'), /ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "model" TEXT/);
+  await store.close();
+  app.stop();
+});
+
+test('restarting on the same working file does not queue the seeded rows for re-upload', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'firm-store-'));
+  const file = join(dir, 'firm.db');
+  const s1 = await connect('postgres://x', quiet, { pool: fakePool() });
+  const a1 = createApp({ ...cfg, dbFile: file }, quiet, { store: s1, seed: {} });
+  await s1.flush(); await s1.close(); a1.stop(); a1.db.close?.();
+  // second boot on the same disk: Postgres hands back its rows as the seed
+  const seed = { kv: [{ key: 'k1', value: '"v"' }], bars: [{ symbol: 'AAA', kind: '1d', json: '[]', as_of: 1, fetched_at: 1 }] };
+  const db = openDb(file, { seed });
+  assert.equal(db.get("SELECT COUNT(*) AS n FROM _changes").n, 0, 'nothing queued by the seed');
+  assert.equal(db.get("SELECT value FROM kv WHERE key = 'k1'").value, '"v"');
+  db.close?.();
+  rmSync(dir, { recursive: true, force: true });
+});
